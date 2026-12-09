@@ -149,3 +149,40 @@
 1. *"I modeled debugging as a cyclic LangGraph v1.0 `StateGraph` (`locate_bug -> generate_patch -> run_tests -> reflect_and_retry -> human_approval -> finalize`) with an explicit `escalate_failure` terminal state after 3 retries so the agent never loops infinitely."*
 2. *"Human-in-the-Loop isn't a blocking `input()` prompt — it uses LangGraph's native `interrupt()` backed by `AsyncSqliteSaver` keyed on `thread_id`, so a paused diff review survives process restarts and resumes cleanly from both CLI and Streamlit via `Command(resume=...)`."*
 3. *"The entire agent graph is unit-tested offline in CI with a scripted `FakeStructuredLLM`, including an end-to-end test over real `langchain-mcp-adapters` and our stdio FastMCP server, so regressions in retry routing or HITL durability are caught without burning API credits."*
+
+---
+
+## Milestone 5: Quantitative Benchmark Evaluation (`evals/`)
+
+### 1. What Was Built
+- `evals/run_eval.py`:
+  - Automated Pass@1 vs. Pass@3 evaluation harness discovering all 10 tasks under `benchmarks/buggy_tasks/`.
+  - Runs each task end-to-end through the **real FastMCP stdio server**, **AST-aware Qdrant + FastEmbed Code RAG**, and **cyclic LangGraph `StateGraph`** with `auto_approve=True` and `write_back_on_approve=False` (keeping benchmark source files pristine).
+  - Measures per-task and aggregate Pass@1, Pass@3, cyclic reflection lift (`+%`), mean attempts, mean latency, token usage (`input`/`output`/`total`), and per-attempt failure tails; renders a `rich` table and persists structured output to `evals/results.json`.
+- `evals/results.json`: Real, unedited benchmark run on **`gemini/gemini-3.5-flash-lite`** across all 10 tasks:
+  - **Pass@1 (single-shot):** `5 / 10` (**50.0%**) — `task_01`, `task_05`, `task_06`, `task_07`, `task_09`
+  - **Pass@3 (cyclic reflection):** `7 / 10` (**70.0%**) — rescued `task_02_currency_rounding` and `task_04_mutable_default` on Attempt 2
+  - **Cyclic Reflection Lift:** **`+20.0%` absolute** (**+40% relative lift** over single-shot)
+  - **Mean Attempts:** `1.5` | **Mean Latency:** `48.83s` | **Total Tokens:** `54,902` (`5,490.2` avg/task)
+- Default model alignment: Updated `.env.example`, `agent/graph.py`, and `evals/run_eval.py` default Gemini model to `gemini-3.5-flash-lite` after the Gemini API returned `404 NOT_FOUND` for `gemini-2.5-flash` on new keys.
+
+### 2. Core Concepts Explained Simply
+- **Pass@1 vs. Pass@k (Execution-Based Evaluation):** `Pass@1` measures how often the agent fixes a bug on its very first patch before seeing any test failure feedback. `Pass@3` measures how often it succeeds within 3 cyclic attempts after inspecting real `pytest` tracebacks and reflecting. The delta (`Pass@3 - Pass@1 = +20.0%`) directly isolates the value added by LangGraph's cyclic reflection loop over a one-shot LLM call.
+- **Failure-Mode Taxonomy:** Not all failures are equal! Separating *reasoning/edge-case misses* (`task_03`), *tool/patch formatting errors* (`task_10`'s `original_snippet not found`), and *infrastructure/API errors* (`task_08`'s HTTP `503 UNAVAILABLE`) tells an engineering team exactly where to invest next.
+
+### 3. Architecture & Design Trade-Offs
+- **Dry-run eval isolation (`write_back_on_approve=False`):** Eval runs verify full patch generation, MCP tool execution, and passing `pytest` inside isolated temp sandboxes without mutating `benchmarks/buggy_tasks/`, so repeated experiments remain apples-to-apples reproducible.
+- **Real MCP + FastEmbed in evals vs. mocked shortcuts:** Running the benchmark through the actual stdio FastMCP server and ONNX embeddings captures realistic end-to-end latency and tool-interface failure modes (like exact snippet-matching failures on `task_10`) rather than an idealized harness.
+- **Honest reporting over cherry-picking:** Recording the real `503 UNAVAILABLE` on `task_08` and the real snippet-matching error on `task_10` instead of hiding them provides concrete evidence for v2 improvements (exponential backoff for 503s and AST-symbol / fuzzy-indentation patch application).
+
+### 4. Bugs/Issues Hit & How They Were Fixed
+- **`gemini-2.5-flash` returned `404 NOT_FOUND` for new API keys:** Google's API error explicitly recommended `gemini-3.5-flash-lite` and warned that `temperature` is ignored for fixed-sampling models. Listed available Flash models via `google-genai`, updated the default to `gemini-3.5-flash-lite`, and removed the redundant `temperature` override for Gemini.
+- **`ExceptionGroup` masking root cause in eval error reporting:** Because `anyio`/`mcp` wraps exceptions inside `BaseExceptionGroup`, printing `str(exc)` hid the underlying `GoogleModelNotFoundError`/`GoogleAPIError`. Added `_unwrap_exception()` in `evals/run_eval.py` so real root errors are surfaced cleanly in both console logs and `results.json`.
+- **Empirical Failure Analysis from `results.json`:**
+  - *Rescued by reflection (`+20%` lift):* On `task_02_currency_rounding`, Attempt 1 used `ROUND_HALF_UP` without importing it (`NameError`); Attempt 2 read the traceback, added the import, and passed 6/6. On `task_04_mutable_default`, Attempt 1 passed 4/5 tests; Attempt 2 read the 1 failing assertion (external list mutation) and passed 5/5.
+  - *Remaining failures:* `task_03_lru_eviction` passed 4/5 tests on all 3 attempts (missed one subtle TTL boundary condition); `task_10_json_validator` hit `original_snippet not found` on Attempts 1 and 3 (3/4 passed on Attempt 2); `task_08_csv_parser` hit a transient Gemini `503 UNAVAILABLE` spike.
+
+### 5. Interview Talking Points
+1. *"On my 10-task benchmark with `gemini-3.5-flash-lite` running through the real FastMCP server and Qdrant Code RAG, cyclic traceback reflection lifted accuracy from 50% Pass@1 to 70% Pass@3 (+20 percentage points, a 40% relative gain) at an average of 1.5 attempts per task."*
+2. *"A concrete example of reflection working: on `task_02_currency_rounding`, Attempt 1 introduced a `NameError` by forgetting to import `ROUND_HALF_UP`, and on `task_04_mutable_default`, Attempt 1 missed caller-side list aliasing — in both cases, inspecting the real `pytest` traceback inside `reflect_and_retry` produced a 100% passing fix on Attempt 2."*
+3. *"Error analysis on the 3 failures pointed directly to high-leverage v2 engineering upgrades: (1) exponential backoff on LLM 503 spikes (`task_08`), (2) AST-symbol or whitespace-tolerant patching to eliminate `original_snippet not found` errors (`task_10`), and (3) richer traceback context for subtle boundary bugs (`task_03`)."*

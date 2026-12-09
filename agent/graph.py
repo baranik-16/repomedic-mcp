@@ -53,11 +53,10 @@ def create_llm(
             raise RuntimeError(
                 "GEMINI_API_KEY is not set. Add a valid key to .env or switch LLM_PROVIDER=ollama."
             )
-        selected_model = model or os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+        selected_model = model or os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
         return ChatGoogleGenerativeAI(
             model=selected_model,
             google_api_key=api_key,
-            temperature=temperature,
         )
 
     if selected_provider == "ollama":
