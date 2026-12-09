@@ -40,6 +40,7 @@ packages = ["rag", "mcp_server", "agent", "app", "evals"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 target-version = "py311"
