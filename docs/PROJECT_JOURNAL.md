@@ -112,3 +112,40 @@
 1. *"I built a custom FastMCP server over stdio that exposes five repo-debugging tools (`list_files`, `search_code`, `read_file`, `apply_patch`, `run_pytest`) with three defense-in-depth layers: canonical path confinement (`Path.resolve().relative_to()`), a `protect_tests` anti-reward-hacking guard, and a strict 15-second subprocess timeout."*
 2. *"Instead of mutating the target repo during trial-and-error cycles, every run operates inside an isolated temporary clone with `reset()` and `diff_against_source()`; changes only touch the user's repo after HITL approval."*
 3. *"While integration-testing MCP stdio on Windows, I debugged two subtle pipe-concurrency bugs: child `pytest` subprocesses inheriting the MCP server's JSON-RPC `stdin` pipe (fixed with `stdin=subprocess.DEVNULL`), and heavy native imports (`qdrant_client`) contending with `anyio`'s stdio wrapper (fixed by pre-warming the index before entering `mcp.run(transport='stdio')`)."*
+
+---
+
+## Milestone 4: Cyclic LangGraph Agent + Durable HITL (`agent/`)
+
+### 1. What Was Built
+- `agent/state.py`:
+  - Pydantic v2 structured output schemas: `BugDiagnosis`, `PatchEdit`, `CodePatch`, and `ReflectionAnalysis`.
+  - Typed `AgentState(TypedDict)` tracking repo/sandbox paths, RAG hits, source contexts, diffs, pytest results, attempt counter (`max_attempts=3`), `attempt_history`, `reflection_notes`, HITL decision, `final_status`, `trace_events`, and accumulated `token_usage`.
+- `agent/prompts.py`:
+  - Grounded `PATCH_SYSTEM_PROMPT` & `build_patch_user_prompt()` (feeding issue report, AST RAG hits, raw source files for verbatim snippet copying, and prior failed diff + traceback + reflection on retries).
+  - `REFLECTION_SYSTEM_PROMPT` & `build_reflection_user_prompt()` for surgical traceback analysis.
+- `agent/graph.py`:
+  - Model-agnostic `create_llm()` factory supporting `ChatGoogleGenerativeAI` (`gemini-2.5-flash`) as primary and `ChatOllama` (`qwen2.5-coder:7b`) via `.env` switch.
+  - `MCPToolBridge` + `open_mcp_bridge()` built on **`langchain-mcp-adapters`** (`MultiServerMCPClient` + `load_mcp_tools(session)`), keeping a single warm stdio MCP session alive for the whole run.
+  - `build_repomedic_graph()`: LangGraph v1.0 cyclic `StateGraph` with 7 nodes (`locate_bug`, `generate_patch`, `run_tests`, `reflect_and_retry`, `human_approval`, `finalize`, `escalate_failure`), conditional routing on `tests_passed` & `attempt < max_attempts`, and LangGraph `interrupt()` for Human-in-the-Loop approval.
+  - Durable persistence via `AsyncSqliteSaver` keyed by `thread_id`, plus `run_repomedic()`, `resume_repomedic(thread_id, decision)`, and `get_thread_state(thread_id)`. Temp sandboxes are preserved while `AWAITING_APPROVAL` and cleaned up automatically after `approve`/`reject`.
+- `tests/test_agent_graph.py`: 4 offline CI tests using a deterministic `FakeStructuredLLM` covering: (1) multi-attempt retry loop + durable SQLite HITL pause/approve verifying the target repo passes `pytest` after resume, (2) HITL reject discarding sandbox edits cleanly, (3) 3-attempt failure escalation generating a structured report, and (4) full end-to-end execution through real `langchain-mcp-adapters` + FastMCP stdio server in dry-run eval mode.
+
+### 2. Core Concepts Explained Simply
+- **Cyclic `StateGraph` vs. Linear Chains:** A linear LangChain pipeline (`Prompt -> LLM -> Output`) runs once and hopes for the best. A LangGraph `StateGraph` lets edges loop *backward* (`run_tests -> reflect_and_retry -> generate_patch`) conditioned on real execution state (`tests_passed == False` and `attempt < max_attempts`). That closed feedback loop turns a guesser into a self-correcting engineer.
+- **Structured Outputs (`with_structured_output(..., include_raw=True)`):** Forces the LLM to return validated JSON conforming to Pydantic schemas (`CodePatch`, `ReflectionAnalysis`) rather than free-form markdown code blocks that break regex parsers — while `include_raw=True` lets us capture exact `usage_metadata` token counts for evaluation.
+- **Durable Checkpointing (`AsyncSqliteSaver`) & `interrupt()` HITL:** When tests pass, the `human_approval` node calls LangGraph's `interrupt(payload)`. Execution suspends immediately and persists the entire graph state to SQLite under `thread_id`. Even if the CLI exits or Streamlit reruns, calling `graph.ainvoke(Command(resume="approve"), config)` restores the exact state and completes `finalize`.
+
+### 3. Architecture & Design Trade-Offs
+- **Clean sandbox reset on every retry (`sandbox.reset()`):** Stacking Attempt 2 edits on top of a partially broken Attempt 1 file frequently causes snippet-matching errors and compounding regressions. Resetting the sandbox to clean source while passing Attempt 1's diff + pytest traceback + reflection into Attempt 2 keeps snippet matching reliable and diffs clean.
+- **Keeping `test_*.py` out of Attempt 1 context:** In `locate_bug`, RepoMedic intentionally retrieves only production source files and `ISSUE.md`. This prevents leaking unit-test answers on Attempt 1 and makes the `Pass@1 -> Pass@3` reflection lift an authentic measure of traceback-driven debugging.
+- **Persistent MCP session vs. per-tool-call spawn:** Using `async with client.session("repomedic") as session: tools = await load_mcp_tools(session)` spawns our FastMCP server once per run instead of respawning Python + Qdrant on every tool call.
+
+### 4. Bugs/Issues Hit & How They Were Fixed
+- **Content-block normalization for `langchain-mcp-adapters >= 0.3`:** Newer versions of `langchain-mcp-adapters` can return tool outputs either as plain strings or as lists of content block dicts (`[{"type": "text", "text": "..."}]`). Adding `_extract_tool_text()` normalized both shapes seamlessly on the first test run.
+- **Preserving sandboxes across HITL restarts:** A naive `finally: sandbox.cleanup()` would delete the temp directory as soon as `interrupt()` paused the run, leaving nothing to copy on `resume_repomedic()`. We track `keep_sandbox = bool(snapshot.interrupts)` and clean up the temp folder inside `resume_repomedic()` after `finalize` completes.
+
+### 5. Interview Talking Points
+1. *"I modeled debugging as a cyclic LangGraph v1.0 `StateGraph` (`locate_bug -> generate_patch -> run_tests -> reflect_and_retry -> human_approval -> finalize`) with an explicit `escalate_failure` terminal state after 3 retries so the agent never loops infinitely."*
+2. *"Human-in-the-Loop isn't a blocking `input()` prompt — it uses LangGraph's native `interrupt()` backed by `AsyncSqliteSaver` keyed on `thread_id`, so a paused diff review survives process restarts and resumes cleanly from both CLI and Streamlit via `Command(resume=...)`."*
+3. *"The entire agent graph is unit-tested offline in CI with a scripted `FakeStructuredLLM`, including an end-to-end test over real `langchain-mcp-adapters` and our stdio FastMCP server, so regressions in retry routing or HITL durability are caught without burning API credits."*
