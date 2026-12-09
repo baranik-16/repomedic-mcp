@@ -280,6 +280,8 @@ class SandboxWorkspace:
             "pytest",
             "-q",
             "--tb=short",
+            "-W",
+            "ignore::pytest.PytestDeprecationWarning",
             "-o",
             "addopts=",
             rel_target,

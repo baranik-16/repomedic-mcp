@@ -186,3 +186,37 @@
 1. *"On my 10-task benchmark with `gemini-3.5-flash-lite` running through the real FastMCP server and Qdrant Code RAG, cyclic traceback reflection lifted accuracy from 50% Pass@1 to 70% Pass@3 (+20 percentage points, a 40% relative gain) at an average of 1.5 attempts per task."*
 2. *"A concrete example of reflection working: on `task_02_currency_rounding`, Attempt 1 introduced a `NameError` by forgetting to import `ROUND_HALF_UP`, and on `task_04_mutable_default`, Attempt 1 missed caller-side list aliasing — in both cases, inspecting the real `pytest` traceback inside `reflect_and_retry` produced a 100% passing fix on Attempt 2."*
 3. *"Error analysis on the 3 failures pointed directly to high-leverage v2 engineering upgrades: (1) exponential backoff on LLM 503 spikes (`task_08`), (2) AST-symbol or whitespace-tolerant patching to eliminate `original_snippet not found` errors (`task_10`), and (3) richer traceback context for subtle boundary bugs (`task_03`)."*
+
+---
+
+## Milestone 6: Interactive Streamlit UI, Rich CLI & Docker (`app/` + `Dockerfile`)
+
+### 1. What Was Built
+- `app/cli.py` (wired as the `repomedic` console script in `pyproject.toml`):
+  - `repomedic list-tasks`: Renders a formatted `rich` table of all 10 built-in buggy benchmark tasks and their issue headlines.
+  - `repomedic fix <task_or_repo_path>`: Streams live LangGraph node updates (`locate_bug`, `generate_patch`, `run_tests`, `reflect_and_retry`, `human_approval`), renders syntax-highlighted unified diffs (`rich.syntax.Syntax`), diagnosis, and verified sandbox `pytest` output, and prompts for interactive HITL review (`approve` / `reject` / `later`). Choosing `later` leaves the session durably persisted in SQLite and prints the exact resume command.
+  - `repomedic resume <thread_id> --decision approve|reject`: Resumes a paused LangGraph `interrupt()` checkpoint from a brand-new process.
+  - Built-in safety guard: defaults to `--dry-run` when targeting `benchmarks/buggy_tasks/` unless `--allow-benchmark-overwrite` is explicitly passed.
+- `app/streamlit_app.py`:
+  - Full interactive web console with two primary tabs:
+    - **Live Debugging Agent:** Choose any of the 10 benchmark tasks or a custom local repo path, configure LLM provider (`gemini`/`ollama`), model, max retries, MCP toggle, and dry-run safety; watch live LangGraph node streaming (`st.status`); inspect **LangGraph Node Trace**, **AST Code RAG Hits** (table + expandable code chunks), and **Attempt History & Pytest Tracebacks**; and click **Approve & Apply Patch** or **Reject & Discard** to resume the durable SQLite `interrupt()` checkpoint via `resume_repomedic()`.
+    - **Benchmark Results:** Loads `evals/results.json` to display live KPI metrics (Pass@1, Pass@3, cyclic lift, mean attempts, latency) and the per-task breakdown table.
+- `Dockerfile` & `.dockerignore`:
+  - Slim Python 3.12 image using `uv sync --frozen --no-dev` for fast, reproducible container builds, exposing port `8501` for Streamlit and supporting CLI overrides via `docker run --env-file .env repomedic repomedic fix ...`.
+- Minor hygiene improvement in `mcp_server/sandbox.py`: Added `-W ignore::pytest.PytestDeprecationWarning` to `run_pytest` so sandboxed pytest tracebacks remain crisp and free of plugin noise.
+
+### 2. Core Concepts Explained Simply
+- **Event Streaming (`graph.astream(..., stream_mode="updates")`):** Rather than freezing the UI for 30+ seconds while the agent loops, LangGraph streams each node's state delta as soon as that node completes. Both the Rich CLI and Streamlit subscribe to `on_node_update` so users watch `locate_bug -> generate_patch -> run_tests -> reflect_and_retry` unfold live.
+- **Stateless Web UI + Stateful Graph Checkpointing:** Streamlit reruns the entire Python script from top to bottom on every button click. Because LangGraph persists the paused graph state inside SQLite (`AsyncSqliteSaver`) keyed by `thread_id`, clicking **Approve** or **Reject** simply invokes `Command(resume=decision)` against the SQLite DB without losing state or re-running the LLM.
+
+### 3. Architecture & Design Trade-Offs
+- **Protecting built-in benchmarks by default in both CLI and UI:** Letting a user casually demo RepoMedic on `task_01_pagination` and click "Approve" would permanently fix the benchmark task and break future evaluations unless protected. Defaulting `dry_run=True` for built-in benchmark tasks (while defaulting `dry_run=False` for custom user repositories) gives safe live demos out of the box.
+- **Single-stage `python:3.12-slim` + `uv` Docker build:** Copying `uv` from the official `ghcr.io/astral-sh/uv` image and running `uv sync --frozen --no-dev` guarantees bit-for-bit parity with `uv.lock` while keeping the Dockerfile minimal and readable.
+
+### 4. Bugs/Issues Hit & How They Were Fixed
+- **Plugin deprecation noise in sandboxed pytest output:** During Milestone 5 evals, temp sandboxes lacked the root `pyproject.toml`, causing `pytest-asyncio` to append a 5-line `PytestDeprecationWarning` to every pytest run. Adding `-W ignore::pytest.PytestDeprecationWarning` in `SandboxWorkspace.run_pytest` keeps LLM traceback prompts and UI logs clean.
+
+### 5. Interview Talking Points
+1. *"Because Streamlit reruns the script on every interaction, naive in-memory agent loops break on HITL buttons. Pairing Streamlit with LangGraph's `interrupt()` + `AsyncSqliteSaver` makes Approve/Reject buttons stateless HTTP triggers that resume the exact persisted `thread_id`."*
+2. *"Both the Rich CLI (`repomedic fix` / `repomedic resume`) and Streamlit UI share the exact same `run_repomedic` / `resume_repomedic` orchestration layer with `stream_mode='updates'`, demonstrating clean separation between agent core and presentation."*
+3. *"The CLI supports leaving an HITL session paused (`later`) and resuming from a completely separate terminal process via `repomedic resume <thread_id> --decision approve`, proving durable execution end-to-end."*
