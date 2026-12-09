@@ -76,3 +76,39 @@
 1. *"I built an AST-aware Code RAG pipeline using Python's `ast` module rather than fixed-window text splitting, capturing decorators, exact line spans, docstrings, and `Class.method` symbols so localization maps directly to editable code ranges."*
 2. *"Code search has a classic failure mode with pure dense embeddings: exact identifier queries like `retry_after` can be outranked by semantically vague text. I fused Qdrant cosine similarity with a snake_case/camelCase-aware lexical scorer (70/30 weighting + exact symbol bonus) to handle both natural-language bug reports and stack-trace symbols."*
 3. *"Using local Qdrant + cached ONNX FastEmbed eliminates external vector DB infrastructure and embedding API spend while keeping latency under 100ms per repo index."*
+
+---
+
+## Milestone 3: Custom Sandboxed Pytest MCP Server (`mcp_server/`)
+
+### 1. What Was Built
+- `mcp_server/sandbox.py`:
+  - `resolve_confined_path(workspace_root, target)`: Strict path-confinement guard that resolves paths and verifies `resolved.relative_to(root)`, rejecting `../` traversal, nested escapes, and absolute paths outside the sandbox with `PathConfinementError`.
+  - `SandboxWorkspace`: Clones the target repo into an isolated temp directory (skipping `.git`, `.venv`, `__pycache__`, etc.), exposes `list_files`, `read_file` (with 1-indexed line numbers), `apply_patch` (verifying `original_snippet` exists uniquely before editing and returning a `difflib.unified_diff`), `run_pytest` (executing `pytest -q --tb=short` with a strict 15s subprocess timeout and 4,000-char output truncation), `reset()`, `diff_against_source()`, and `apply_to_target()` (used only after HITL approval).
+  - Reward-hacking prevention: `protect_tests=True` blocks `apply_patch` from modifying `test_*.py` / `*_test.py` files so an autonomous agent cannot cheat by weakening assertions.
+- `mcp_server/server.py`:
+  - Custom **FastMCP** server (`repomedic-pytest-mcp`) running over **stdio JSON-RPC transport** (`python -m mcp_server.server --workspace <dir>`).
+  - Exposes all 5 tools: `list_files`, `search_code` (backed by lazy-loaded AST Qdrant/FastEmbed `CodeIndex` that auto-reindexes after every `apply_patch`), `read_file`, `apply_patch`, and `run_pytest`.
+- `tests/test_mcp_sandbox.py`: 4 comprehensive unit + live MCP stdio integration tests covering path-traversal rejection, sandbox isolation, unique-snippet & `protect_tests` guards, strict pytest timeout enforcement (`exit_code == 124`), and a live `ClientSession` + `stdio_client` handshake exercising all 5 MCP tools over JSON-RPC.
+
+### 2. Core Concepts Explained Simply
+- **Model Context Protocol (MCP):** Think of MCP as "USB-C for AI tools." Instead of hardcoding tool functions inside one agent framework, an MCP server exposes tools over a standardized **JSON-RPC 2.0** protocol (here via `stdio` pipes). Any MCP-compatible client (LangGraph via `langchain-mcp-adapters`, Claude Desktop, Cursor, or custom CLI) can discover tool schemas via `list_tools` and invoke them via `call_tool`.
+- **Sandboxed Copy-on-Write Execution:** Running LLM-generated code edits directly on the user's repository risks corrupting working files or mutating benchmark fixtures. Cloning into a temp sandbox lets the agent experiment, retry, and run `pytest` freely; verified changes are written back to the target directory *only* after explicit human approval.
+- **Unique-Snippet Patching vs. Full-File Overwrites:** Asking an LLM to rewrite an entire 400-line file wastes output tokens and risks accidental deletions. Requiring a unique `original_snippet` + `replacement_snippet` produces minimal, auditable unified diffs and fails fast with actionable errors if the snippet is missing or ambiguous.
+
+### 3. Architecture & Design Trade-Offs
+- **Stdio transport vs. HTTP/SSE MCP server:** Stdio requires zero port binding, works cleanly per sandbox invocation (1 ephemeral workspace = 1 dedicated server process), and avoids cross-session state leaks when evaluating multiple repositories concurrently.
+- **Pre-loop RAG warmup + dirty-flag invalidation:** Pre-initializing `CodeIndex` inside `run_stdio()` right before starting the JSON-RPC stdio event loop keeps `mcp_server` imports lightweight for CLI/tests while preventing heavy native imports (`qdrant_client`/`grpc`/`onnxruntime`) from contending with active stdio pipes on Windows; setting `_index_dirty = True` inside `apply_patch` guarantees post-patch searches never return stale code.
+- **Strict `protect_tests=True` enforcement at the MCP boundary:** Enforcing "don't edit tests" only in a prompt is fragile; enforcing it inside the MCP server's `apply_patch` tool provides a hard security guarantee against reward hacking.
+
+### 4. Bugs/Issues Hit & How They Were Fixed
+- **`runpy` `RuntimeWarning` on `python -m mcp_server.server`:** Eagerly importing `mcp_server.server` inside `mcp_server/__init__.py` caused Python's `runpy` to warn that the module was already in `sys.modules`. Removed the eager import from `__init__.py`.
+- **`run_pytest` deadlocking MCP stdio on Windows (`stdin` handle inheritance):** Spawning `subprocess.run(["python", "-m", "pytest", ...])` without `stdin=subprocess.DEVNULL` caused the child pytest process on Windows to inherit the MCP server's JSON-RPC `stdin` pipe handle, stalling stdio tool responses. Adding `stdin=subprocess.DEVNULL` fixed `run_pytest` immediately.
+- **Lazy `qdrant_client` import deadlocking inside active `FastMCP` stdio loop:** Importing `qdrant_client` inside the `search_code` tool handler while `anyio` was actively wrapping `sys.stdin` stalled `CallToolRequest` on Windows. Warming `self._ensure_index()` inside `run_stdio()` *before* entering `self.mcp.run(transport="stdio")` eliminated the deadlock and made `search_code` respond in ~10ms.
+- **`pytest` captured stderr vs. `stdio_client`:** Passing `errlog=open(os.devnull, "w")` to `stdio_client` avoided clashes with pytest's `EncodedFile` capture wrapper.
+- **`ruff` `SIM108` lint warning:** Simplified the `if/else` path resolution in `resolve_confined_path` to a concise ternary expression so `ruff check` passes with zero warnings.
+
+### 5. Interview Talking Points
+1. *"I built a custom FastMCP server over stdio that exposes five repo-debugging tools (`list_files`, `search_code`, `read_file`, `apply_patch`, `run_pytest`) with three defense-in-depth layers: canonical path confinement (`Path.resolve().relative_to()`), a `protect_tests` anti-reward-hacking guard, and a strict 15-second subprocess timeout."*
+2. *"Instead of mutating the target repo during trial-and-error cycles, every run operates inside an isolated temporary clone with `reset()` and `diff_against_source()`; changes only touch the user's repo after HITL approval."*
+3. *"While integration-testing MCP stdio on Windows, I debugged two subtle pipe-concurrency bugs: child `pytest` subprocesses inheriting the MCP server's JSON-RPC `stdin` pipe (fixed with `stdin=subprocess.DEVNULL`), and heavy native imports (`qdrant_client`) contending with `anyio`'s stdio wrapper (fixed by pre-warming the index before entering `mcp.run(transport='stdio')`)."*
