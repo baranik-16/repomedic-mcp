@@ -220,3 +220,28 @@
 1. *"Because Streamlit reruns the script on every interaction, naive in-memory agent loops break on HITL buttons. Pairing Streamlit with LangGraph's `interrupt()` + `AsyncSqliteSaver` makes Approve/Reject buttons stateless HTTP triggers that resume the exact persisted `thread_id`."*
 2. *"Both the Rich CLI (`repomedic fix` / `repomedic resume`) and Streamlit UI share the exact same `run_repomedic` / `resume_repomedic` orchestration layer with `stream_mode='updates'`, demonstrating clean separation between agent core and presentation."*
 3. *"The CLI supports leaving an HITL session paused (`later`) and resuming from a completely separate terminal process via `repomedic resume <thread_id> --decision approve`, proving durable execution end-to-end."*
+
+---
+
+## Milestone 7: Portfolio Polish (`README.md` & `docs/INTERVIEW_GUIDE.md`)
+
+### 1. What Was Built
+- `README.md`: Complete portfolio showcase featuring:
+  - End-to-end Mermaid architecture diagram illustrating the cyclic LangGraph `StateGraph`, `AsyncSqliteSaver` HITL `interrupt()`, `langchain-mcp-adapters`, custom FastMCP stdio server, AST Code RAG, and isolated sandbox.
+  - Real measured Pass@1 (`50.0%`) vs. Pass@3 (`70.0%`, `+20.0%` lift) benchmark summary and 10-task breakdown table sourced directly from `evals/results.json`.
+  - Concrete empirical reflection & failure-mode analysis with a data-driven v2 engineering roadmap.
+  - Quickstart, live demo commands (Streamlit, Rich CLI with cross-process HITL resume, Eval runner, Docker), and full repository layout.
+- `docs/INTERVIEW_GUIDE.md`: 10 deep Senior/Staff AI Engineer interview questions and structured answers anchored directly to RepoMedic's files, design trade-offs, Windows MCP stdio debugging war stories, and measured benchmark metrics.
+
+### 2. Core Concepts Explained Simply
+- **Evidence-Driven Engineering Documentation:** Strong AI engineering portfolios don't just list buzzwords—they pair a clear architecture diagram with *reproducible commands*, *real quantitative metrics*, and *honest failure analysis* showing you understand where an agent breaks and how to engineer the next iteration.
+
+### 3. Architecture & Design Trade-Offs
+- **Honest failure taxonomy over vanity benchmarks:** Including the real `503 UNAVAILABLE`, `original_snippet not found`, and TTL boundary edge-case failures directly in `README.md` and `INTERVIEW_GUIDE.md` demonstrates staff-level systems maturity and naturally bridges into v2 architectural discussions during interviews.
+
+### 4. Bugs/Issues Hit & How They Were Fixed
+- Verified all repository file references, benchmark metrics, and CLI/Streamlit/Docker commands in `README.md` and `docs/INTERVIEW_GUIDE.md` match the actual codebase and `evals/results.json` 1:1.
+
+### 5. Interview Talking Points
+1. *"I maintain both a living build journal (`docs/PROJECT_JOURNAL.md`) and a codebase-grounded interview guide (`docs/INTERVIEW_GUIDE.md`) so every architecture choice—from AST chunking to `stdin=subprocess.DEVNULL` on Windows MCP stdio—is backed by reproducible code and real metrics."*
+2. *"Every metric in the README (`50% Pass@1 -> 70% Pass@3`, `+20%` lift, `1.5` mean attempts) comes directly from `evals/results.json` and can be reproduced with one CLI command."*
